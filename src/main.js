@@ -18,7 +18,7 @@ const SHAPE_TYPES = Object.freeze([...WINDOWS_SHAPE_TYPES, ...EXTRA_SHAPE_TYPES]
 const SHAPE_LABELS = Object.freeze({ ...WINDOWS_SHAPE_LABELS, ...EXTRA_SHAPE_LABELS });
 const buildShapePoints = (type, bounds) => EXTRA_SHAPE_TYPES.includes(type) ? buildExtraShapePoints(type, bounds) : buildWindowsShapePoints(type, bounds);
 const shapeIconPathData = (type) => EXTRA_SHAPE_TYPES.includes(type) ? extraShapeIconPathData(type) : windowsShapeIconPathData(type);
-const APP_VERSION = '0.1.148';
+const APP_VERSION = '0.1.150';
 const DB_NAME = 'AgendaIPadReintegrationDB';
 const DB_VERSION = 4;
 const STORE = 'pages';
@@ -287,6 +287,14 @@ let saveTimer = 0;
 // persistNow precedente di azzerare dirty dopo che una nuova modifica è stata
 // programmata mentre la transazione IndexedDB precedente era ancora in corso.
 let saveRequestSerial = 0;
+// 0.1.150: revisione delle scritture e barriera fra proiezione remota e snapshot locale.
+let localWriteRevision = 0;
+let localWritesInFlight = 0;
+let remoteApplyInProgress = false;
+let remoteEventGuard = null;
+let remotePageCommit = null;
+let pendingRemoteProjection = null;
+let remoteProjectionTimer = 0;
 let idleHandle = 0;
 let dpr = 1;
 let storageBusy = false;
@@ -725,7 +733,10 @@ async function setPageColor(color) {
     statusLabel.textContent = 'applico colore a tutta l’agenda…';
     cancelPendingSave();
     const descriptor = pageDescriptor();
-    const currentOk = await persistSnapshot(descriptor, strokes, false, pageStyle);
+    const saveRevision = captureInkRevision();
+    const saving = persistSnapshot(descriptor, strokes, false, pageStyle);
+    saveRevision.write = localWriteRevision;
+    const currentOk = await saving;
     if (!currentOk) {
       pageStyleBulkBusy = false;
       updatePageStyleUi();
@@ -738,7 +749,7 @@ async function setPageColor(color) {
       const updated = await applyGlobalPageStyleField('color', color);
       session.storageWrites++;
       statusLabel.textContent = `colore applicato a tutta l’agenda (${updated} pagine salvate)`;
-      dirty = false;
+      if (!drawing && sameInkRevision(saveRevision)) dirty = false;
     } catch (err) {
       session.storageErrors++;
       console.warn('Applicazione globale colore carta non riuscita', err);
@@ -772,7 +783,10 @@ async function setPageTemplate(template) {
     statusLabel.textContent = 'applico modello a tutta l’agenda…';
     cancelPendingSave();
     const descriptor = pageDescriptor();
-    const currentOk = await persistSnapshot(descriptor, strokes, false, pageStyle);
+    const saveRevision = captureInkRevision();
+    const saving = persistSnapshot(descriptor, strokes, false, pageStyle);
+    saveRevision.write = localWriteRevision;
+    const currentOk = await saving;
     if (!currentOk) {
       pageStyleBulkBusy = false;
       updatePageStyleUi();
@@ -785,7 +799,7 @@ async function setPageTemplate(template) {
       const updated = await applyGlobalPageStyleField('template', template);
       session.storageWrites++;
       statusLabel.textContent = `modello applicato a tutta l’agenda (${updated} pagine salvate)`;
-      dirty = false;
+      if (!drawing && sameInkRevision(saveRevision)) dirty = false;
     } catch (err) {
       session.storageErrors++;
       console.warn('Applicazione globale modello pagina non riuscita', err);
@@ -2629,16 +2643,20 @@ async function registerBlob(blob, mimeType = '') {
 
 async function ensureImageBlob(image) {
   if (!image?.src) return false;
+  const revision = captureInkRevision();
   if (isSha256Hash(image.blobHash) && await hasSyncBlob(image.blobHash).catch(() => false)) return false;
+  if (inkMutationBusy() || !sameInkRevision(revision) || !images.includes(image)) throw new DOMException('Ink priority: pagina cambiata', 'AbortError');
   const before = cloneImageObject(image);
   const blob = dataUrlToBlob(image.src);
   const row = await registerBlob(blob, image.mimeType || blob.type);
+  if (inkMutationBusy() || !sameInkRevision(revision) || !images.includes(image)) throw new DOMException('Ink priority: pagina cambiata', 'AbortError');
   image.blobHash = row.hash;
   image.blobSize = row.size;
   image.mimeType = row.mimeType;
   image.modifiedAt = image.modifiedAt || new Date().toISOString();
   if (pageSyncAllowed()) syncFoundation?.recordImageMetadata(pageDescriptor(), 'image.update', image, { before, blobMigration: true });
   dirty = true;
+  saveRequestSerial++;
   return true;
 }
 
@@ -2783,8 +2801,117 @@ async function queueAuthoritativeGroupSnapshot() {
   return { records: records.length, events: queued, vaultRows: vaultRows.length };
 }
 
+// Conserva la revisione locale attraverso gli await del pull e del caricamento.
+function captureInkRevision() {
+  return { key: currentPageKey(), serial: saveRequestSerial, write: localWriteRevision,
+    strokes, images, style: pageStyle };
+}
+function sameInkRevision(revision) {
+  return revision.key === currentPageKey() && revision.serial === saveRequestSerial
+    && revision.write === localWriteRevision && revision.strokes === strokes
+    && revision.images === images && revision.style === pageStyle;
+}
+function inkMutationBusy(allowPageTurning = false) {
+  return drawing || Boolean(shapeGesture) || (!allowPageTurning && (pageTurning || Boolean(pageSwipe)))
+    || pageStyleBulkBusy || imageBusy || Boolean(imageGesture) || eraserClearBusy;
+}
+function remoteInkUnsafe() {
+  return dirty || inkMutationBusy() || storageBusy || localWritesInFlight > 0
+    || Boolean(passwordVault?.isWriting?.()) || Boolean(backupFoundation?.isRunning?.());
+}
+function assertRemoteInkSafe(revision = remoteEventGuard) {
+  if (remoteInkUnsafe() || (revision && !sameInkRevision(revision))) {
+    throw new DOMException('Ink priority: modifiche locali o revisione cambiata', 'AbortError');
+  }
+}
+// Al completamento della transazione remota, una Pencil potrebbe aver già
+// ripreso a scrivere. Conserva le modifiche locali per ID (anche le cancellazioni)
+// e incorpora soltanto le modifiche remote compatibili. Mai cancellare un tratto
+// nuovo perché assente nello snapshot remoto. Gli oggetti legacy senza ID
+// vengono conservati se nel frattempo è cambiato lo stato locale.
+function sameProjectionItem(a, b) {
+  if (!a || !b) return a === b;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key => a[key] === b[key]);
+}
+function mergeRemoteProjectionItems(base, local, incoming) {
+  const before = new Map(base.filter(x => x?.id).map(x => [String(x.id), x]));
+  const remote = new Map(incoming.filter(x => x?.id).map(x => [String(x.id), x]));
+  const seen = new Set();
+  const result = [];
+  for (const item of local) {
+    const id = item?.id ? String(item.id) : '';
+    if (!id) { result.push(item); continue; }
+    seen.add(id);
+    if (!before.has(id) || !sameProjectionItem(before.get(id), item)) result.push(item);
+    else if (remote.has(id)) result.push(remote.get(id));
+  }
+  for (const item of incoming) {
+    const id = item?.id ? String(item.id) : '';
+    if (id && !seen.has(id) && !before.has(id)) { result.push(item); seen.add(id); }
+  }
+  return result;
+}
+function queueRemoteProjection(record, baseline) {
+  if (!baseline || record.date !== currentPageKey()) return;
+  pendingRemoteProjection = { record, baseline };
+  scheduleRemoteProjection();
+}
+function scheduleRemoteProjection() {
+  if (remoteProjectionTimer) return;
+  remoteProjectionTimer = setTimeout(() => {
+    remoteProjectionTimer = 0;
+    if (!applyPendingRemoteProjection() && pendingRemoteProjection) scheduleRemoteProjection();
+  }, 150);
+}
+function applyPendingRemoteProjection(allowPageTurning = false, allowClear = false) {
+  const pending = pendingRemoteProjection;
+  if (!pending) return true;
+  if (pending.record.date !== currentPageKey()) { pendingRemoteProjection = null; return true; }
+  // Durante la navigazione uno snapshot locale deve poter incorporare il delta
+  // prima di lasciare la pagina, senza ridisegnare il tratto attivo.
+  if (drawing || shapeGesture || imageBusy || imageGesture || (!allowClear && eraserClearBusy)
+      || (!allowPageTurning && (pageTurning || pageSwipe || pageStyleBulkBusy))) return false;
+  const { record, baseline } = pending;
+  // Una nuova istanza pulita della pagina è stata letta da IDB dopo il commit.
+  if (!dirty && baseline.revision.strokes !== strokes) { pendingRemoteProjection = null; return true; }
+  const localChanged = dirty || !sameInkRevision(baseline.revision);
+  const incomingStrokes = Array.isArray(record.strokes) ? record.strokes : [];
+  const incomingImages = imagesFromRecord(record);
+  const nextStrokes = localChanged ? mergeRemoteProjectionItems(baseline.strokes, strokes, incomingStrokes) : incomingStrokes;
+  const nextImages = localChanged ? mergeRemoteProjectionItems(baseline.images, images, incomingImages) : incomingImages;
+  const nextStyle = pageStyleFromRecord(record);
+  if (localChanged) {
+    for (const key of Object.keys(baseline.style)) {
+      if (pageStyle[key] !== baseline.style[key]) nextStyle[key] = pageStyle[key];
+    }
+  }
+  // Mantieni l'identità degli array già catturati da eventuali salvataggi.
+  strokes.length = 0;
+  for (const item of nextStrokes) strokes.push(item);
+  images.length = 0;
+  for (const item of nextImages) images.push(item);
+  if (selectedImageId && !images.some(item => item.id === selectedImageId)) selectedImageId = null;
+  const previousPaperColor = pageStyle.color;
+  Object.assign(pageStyle, nextStyle);
+  pendingRemoteProjection = null;
+  if (!localChanged) resetUndoHistory();
+  if (!pageTurning) {
+    applyPageStyle();
+    if (pageStyle.color !== previousPaperColor) applyToolDefaultsForPaper(pageStyle.color);
+    updatePageStyleUi();
+    renderAll(); renderImages();
+  }
+  return true;
+}
+
 function putRemoteEventResult(event, status, pageRecord = null, detail = null) {
-  return new Promise((resolve, reject) => {
+  assertRemoteInkSafe();
+  const baseline = pageRecord && pageRecord.date === currentPageKey() ? {
+    revision: captureInkRevision(), strokes: strokes.map(item => ({ ...item })),
+    images: images.map(item => ({ ...item })), style: { ...pageStyle }
+  } : null;
+  const committed = new Promise((resolve, reject) => {
     const stores = pageRecord ? [STORE, SYNC_EVENT_STORE, SYNC_META_STORE] : [SYNC_EVENT_STORE, SYNC_META_STORE];
     const tx = db.transaction(stores, 'readwrite');
     if (pageRecord) tx.objectStore(STORE).put(pageRecord);
@@ -2797,10 +2924,17 @@ function putRemoteEventResult(event, status, pageRecord = null, detail = null) {
     };
     tx.objectStore(SYNC_EVENT_STORE).put(remoteRow);
     if (syncFoundation) tx.objectStore(SYNC_META_STORE).put(syncFoundation.getStateRow());
-    tx.oncomplete = () => resolve();
+    tx.oncomplete = () => {
+      if (baseline) queueRemoteProjection(pageRecord, baseline);
+      resolve();
+    };
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error || new Error('Applicazione evento LAN annullata'));
   });
+  if (!pageRecord) return committed;
+  const barrier = committed.finally(() => { if (remotePageCommit === barrier) remotePageCommit = null; });
+  remotePageCommit = barrier;
+  return barrier;
 }
 
 function maximalEntityEvents(events) {
@@ -2856,12 +2990,6 @@ async function applyRemoteStrokeEvent(event) {
   page.version = APP_VERSION;
   page.modifiedAt = new Date().toISOString();
   await putRemoteEventResult(event, conflict ? 'conflict-preserved' : 'applied', page, conflict ? 'add/delete concorrenti: stroke preservato' : null);
-  if (currentPageKey() === pageKeyValue && !drawing && !pageTurning && !dirty) {
-    // Il pull remoto avviene fuori dal percorso realtime. Se la pagina corrente non ha
-    // modifiche locali pendenti, aggiorniamo subito la vista anche per testo Windows.
-    strokes = pageStrokes;
-    renderAll();
-  }
   return conflict ? { applied: 1, conflicts: 1 } : { applied: 1 };
 }
 
@@ -2933,6 +3061,7 @@ async function migrateLegacyErasersOnCurrentPage() {
   if (!legacy.length || !syncFoundation || drawing || dirty) return false;
 
   const descriptor = pageDescriptor();
+  const migrationRevision = captureInkRevision();
   const initial = [...strokes];
   const initialIndex = new Map(initial.map((stroke, index) => [String(stroke?.id || ''), index]));
   const eventByStrokeId = new Map();
@@ -2982,10 +3111,12 @@ async function migrateLegacyErasersOnCurrentPage() {
   }
 
   if (normalized.length === initial.length && normalized.every((stroke, i) => stroke === initial[i])) return false;
-  strokes = normalized;
-  renderAll();
+  if (dirty || drawing || !sameInkRevision(migrationRevision) || localWritesInFlight) return false;
   try {
     const record = await getRecord(descriptor.key);
+    if (dirty || drawing || !sameInkRevision(migrationRevision) || localWritesInFlight) return false;
+    strokes = normalized;
+    renderAll();
     if (record) {
       await putRecord({ ...record, strokes: normalized, version: APP_VERSION, modifiedAt: new Date().toISOString() });
       session.storageWrites++;
@@ -3118,6 +3249,9 @@ async function applyRemotePasswordVaultEvent(event) {
     return { ignored: 1 };
   }
   const storedRow = { ...incoming, lastSyncClock: incomingClock };
+  assertRemoteInkSafe();
+  // Una busta Vault remota non deve bloccare la Rubrica mentre è in uso.
+  if (currentPageKind === 'rubrica') throw new DOMException('Ink priority: Rubrica aperta', 'AbortError');
   await new Promise((resolve, reject) => {
     const tx = db.transaction([PASSWORD_VAULT_STORE, SYNC_EVENT_STORE, SYNC_META_STORE], 'readwrite');
     tx.objectStore(PASSWORD_VAULT_STORE).put(storedRow);
@@ -3139,34 +3273,47 @@ async function applyRemotePasswordVaultEvent(event) {
 
 async function applyRemoteSyncEvents(events) {
   const totals = { applied: 0, deferred: 0, ignored: 0, conflicts: 0 };
-  await openDb();
-  for (const event of events || []) {
-    if (drawing || pageTurning || imageBusy || imageGesture) throw new DOMException('Ink priority', 'AbortError');
-    if (!event?.eventId || Number(event.protocolVersion) !== 1) { totals.ignored++; continue; }
-    await prepareRestoreRecoveryPage(event);
-    const duplicate = await getSyncEvent(event.eventId);
-    if (duplicate) { totals.ignored++; continue; }
-    syncFoundation?.observeRemoteEvent(event);
-    let result;
-    if (event.operation === 'page.snapshot.set') result = await applyRemotePageSnapshotEvent(event);
-    else if (event.operation === 'stroke.add' || event.operation === 'stroke.delete') result = await applyRemoteStrokeEvent(event);
-    else if (event.operation === 'planner.timetable.cell.set') result = await applyRemoteSharedWeeklyTimetableEvent(event);
-    else if (event.operation === 'planner.timetable.ink.stroke.add') result = await applyRemoteSharedWeeklyTimetableInkStrokeEvent(event);
-    else if (event.operation === 'page.clear') result = await applyRemotePageClear(event);
-    else if (event.operation === 'page.property.set') result = await applyRemotePageProperty(event);
-    else if (event.entityType === 'image-object') result = await applyRemoteImageEvent(event);
-    else if (event.entityType === 'password-vault' && event.operation === 'vault.envelope.set') result = await applyRemotePasswordVaultEvent(event);
-    else {
-      await putRemoteEventResult(event, 'deferred', null, 'tipo evento non ancora applicato');
-      result = { deferred: 1 };
+  if (remoteApplyInProgress) throw new DOMException('Sync applicazione già in corso', 'AbortError');
+  remoteApplyInProgress = true;
+  try {
+    await openDb();
+    for (const event of events || []) {
+      if (!applyPendingRemoteProjection()) throw new DOMException('Ink priority: proiezione rinviata', 'AbortError');
+      assertRemoteInkSafe(null);
+      remoteEventGuard = captureInkRevision();
+      if (!event?.eventId || Number(event.protocolVersion) !== 1) { totals.ignored++; continue; }
+      await prepareRestoreRecoveryPage(event);
+      assertRemoteInkSafe();
+      const duplicate = await getSyncEvent(event.eventId);
+      assertRemoteInkSafe();
+      if (duplicate) { totals.ignored++; continue; }
+      syncFoundation?.observeRemoteEvent(event);
+      let result;
+      if (event.operation === 'page.snapshot.set') result = await applyRemotePageSnapshotEvent(event);
+      else if (event.operation === 'stroke.add' || event.operation === 'stroke.delete') result = await applyRemoteStrokeEvent(event);
+      else if (event.operation === 'planner.timetable.cell.set') result = await applyRemoteSharedWeeklyTimetableEvent(event);
+      else if (event.operation === 'planner.timetable.ink.stroke.add') result = await applyRemoteSharedWeeklyTimetableInkStrokeEvent(event);
+      else if (event.operation === 'page.clear') result = await applyRemotePageClear(event);
+      else if (event.operation === 'page.property.set') result = await applyRemotePageProperty(event);
+      else if (event.entityType === 'image-object') result = await applyRemoteImageEvent(event);
+      else if (event.entityType === 'password-vault' && event.operation === 'vault.envelope.set') result = await applyRemotePasswordVaultEvent(event);
+      else {
+        await putRemoteEventResult(event, 'deferred', null, 'tipo evento non ancora applicato');
+        result = { deferred: 1 };
+      }
+      for (const key of Object.keys(totals)) totals[key] += Number(result?.[key]) || 0;
+      // Niente loadInitialPage() globale: la transazione proietta soltanto la
+      // pagina realmente interessata. Se la Pencil è ripartita, la proiezione
+      // resta in attesa; il cursor non avanza per un batch interrotto.
+      if (!applyPendingRemoteProjection()) throw new DOMException('Ink priority: proiezione rinviata', 'AbortError');
+      await new Promise((resolve) => setTimeout(resolve, 0));
     }
-    for (const key of Object.keys(totals)) totals[key] += Number(result?.[key]) || 0;
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    return totals;
+  } finally {
+    remoteEventGuard = null;
+    remoteApplyInProgress = false;
   }
-  if (events?.length) await loadInitialPage();
-  return totals;
 }
-
 
 
 function loadSyncRestoreGuard() {
@@ -3287,6 +3434,7 @@ async function prepareRestoreRecoveryPage(event) {
   if (!syncRecoveryRebuildActive || !recoveryEventTouchesPage(event)) return;
   const key = String(event.descriptor?.key || '');
   if (!key || syncRecoveryRebuiltPages.has(key)) return;
+  assertRemoteInkSafe();
   await deleteRecord(key);
   syncRecoveryRebuiltPages.add(key);
 }
@@ -3392,6 +3540,8 @@ function isRepeatedEpochReload(details = {}) {
 
 async function handleRemoteGroupEpochMismatch(details = {}) {
   if (isSyncRestorePending()) return;
+  assertRemoteInkSafe(null);
+  if (remoteApplyInProgress || remotePageCommit || pendingRemoteProjection) throw new DOMException('Ink priority: aggiornamento in corso', 'AbortError');
   const repeatedReload = isRepeatedEpochReload(details);
   beginRemoteGroupEpochGuard(details);
   lanTransport?.suspendForInk();
@@ -3418,6 +3568,11 @@ async function handleRemoteGroupEpochMismatch(details = {}) {
     return;
   }
 
+  if (remoteInkUnsafe()) {
+    updateSyncRestoreGuard({ phase:'epoch-mismatch-reload-deferred', lastError:'Riavvio rinviato: modifiche locali o operazione in corso.' });
+    statusLabel.textContent = 'Sync sospesa · riavvio rinviato per proteggere le annotazioni';
+    return;
+  }
   saveEpochReloadGuard(details);
   location.reload();
 }
@@ -3469,8 +3624,10 @@ async function runPendingRestoreReconciliation() {
 
 async function retryPendingRestoreReconciliation() {
   if (!isSyncRestorePending()) return false;
+  if (remoteInkUnsafe() || remotePageCommit || pendingRemoteProjection) return false;
   updateSyncRestoreGuard({ phase: 'restore-applied', lastError: '', retryAt: new Date().toISOString() });
   await resetSyncStores();
+  if (remoteInkUnsafe()) return false;
   location.reload();
   return true;
 }
@@ -5847,7 +6004,22 @@ async function recoverLifecycleJournal() {
 
 async function persistSnapshot(descriptor, pageStrokes, updateStatus = true, pageStyleSnapshot = pageStyle, pageImages = images) {
   let syncCommit = null;
+  const wasCurrentPage = descriptor?.key === currentPageKey();
+  const wasCurrentStrokes = wasCurrentPage && pageStrokes === strokes;
+  const wasCurrentImages = wasCurrentPage && pageImages === images;
+  localWriteRevision++;
+  localWritesInFlight++;
+  storageBusy = true;
   try {
+    // Un evento remoto già entrato in IndexedDB termina prima del nostro
+    // snapshot; il suo delta è incorporato senza perdere i nuovi tratti.
+    if (remotePageCommit) await remotePageCommit.catch(() => {});
+    if (wasCurrentPage && descriptor.key === currentPageKey() && pendingRemoteProjection) {
+      if (!applyPendingRemoteProjection(true)) return false;
+      if (wasCurrentStrokes) pageStrokes = strokes;
+      if (wasCurrentImages) pageImages = images;
+      pageStyleSnapshot = { ...pageStyle };
+    }
     // 0.1.104 — la Rubrica usa lo stesso motore Ink di Note, ma non viene mai
     // scritta in chiaro nello store pagine. Lo snapshot viene consegnato al Vault,
     // cifrato e sincronizzato come unico involucro opaco AES-GCM.
@@ -5918,7 +6090,8 @@ async function persistSnapshot(descriptor, pageStrokes, updateStatus = true, pag
     console.warn('Persistenza reintegrazione non riuscita', err);
     return false;
   } finally {
-    storageBusy = false;
+    localWritesInFlight--;
+    storageBusy = localWritesInFlight > 0;
   }
 }
 
@@ -5929,14 +6102,21 @@ async function persistNow() {
   const snapshot = strokes;
   const imageSnapshot = images;
   const requestSerial = saveRequestSerial;
-  const ok = await persistSnapshot(descriptor, snapshot, true, pageStyle, imageSnapshot);
+  const styleSnapshot = pageStyle;
+  const saving = persistSnapshot(descriptor, snapshot, true, styleSnapshot, imageSnapshot);
+  const writeRevision = localWriteRevision;
+  const ok = await saving;
   // Non dichiarare la pagina pulita se, mentre questa transazione era in corso,
   // è stata programmata una nuova modifica. Questo è il caso che faceva sparire
   // i tratti quando si cambiava pagina subito dopo avere scritto.
-  if (ok && currentPageKey() === saveKey && strokes === snapshot && saveRequestSerial === requestSerial) {
+  if (ok && currentPageKey() === saveKey && strokes === snapshot && images === imageSnapshot
+      && pageStyle === styleSnapshot && saveRequestSerial === requestSerial && localWriteRevision === writeRevision
+      && !drawing && !shapeGesture && !imageBusy && !imageGesture && !eraserClearBusy) {
     dirty = false;
     clearLifecycleJournalForKey(saveKey);
     scheduleCloudAuto('local-commit', 5000);
+  } else if (ok && dirty && currentPageKey() === saveKey) {
+    statusLabel.textContent = 'da salvare';
   }
 }
 
@@ -6599,10 +6779,26 @@ async function clearCurrentPage(options = {}) {
   eraserClearBusy = true;
   cancelPendingSave();
   const clearedDescriptor = pageDescriptor();
+  const clearSerial = saveRequestSerial;
+  const clearWriteRevision = ++localWriteRevision;
+  // Attendi soltanto una transazione remota già avviata. La cancellazione
+  // esplicita deve seguire quel commit, non essere annullata dalla proiezione.
+  if (remotePageCommit) await remotePageCommit.catch(() => {});
+  if (drawing || currentPageKey() !== clearedDescriptor.key || saveRequestSerial !== clearSerial) {
+    eraserClearBusy = false;
+    if (dirty) scheduleSave();
+    return false;
+  }
+  if (pendingRemoteProjection?.record.date === clearedDescriptor.key && !applyPendingRemoteProjection(true, true)) {
+    eraserClearBusy = false;
+    if (dirty) scheduleSave();
+    return false;
+  }
   const removedStrokeIds = strokes.map((stroke) => stroke?.id).filter(Boolean);
   const removedImageIds = images.map((image) => image?.id).filter(Boolean);
   strokes = [];
   images = [];
+  dirty = true;
   selectedImageId = null;
   resetUndoHistory();
   renderAll();
@@ -6616,7 +6812,8 @@ async function clearCurrentPage(options = {}) {
     await deleteRecordWithSync(clearedDescriptor.key, clearCommit);
     const txMs = performance.now() - txStart;
     if (clearCommit.eventIds?.length) syncFoundation?.markAtomicCommitSucceeded(clearCommit.eventIds, txMs);
-    dirty = false;
+    if (currentPageKey() === clearedDescriptor.key && saveRequestSerial === clearSerial
+        && localWriteRevision === clearWriteRevision && !drawing) dirty = false;
     statusLabel.textContent = reason === 'eraser-triple-tap' ? 'pagina cancellata · triplo tap Gomma' : 'pagina vuota';
     return true;
   } catch (err) {
@@ -7107,8 +7304,14 @@ async function flushRubricaCurrentPage(updateStatus = false) {
   const descriptor = pageDescriptor();
   const snapshot = strokes;
   const imageSnapshot = images;
-  const ok = await persistSnapshot(descriptor, snapshot, updateStatus, { ...pageStyle, template:'ruled' }, imageSnapshot);
-  if (ok && currentPageKind === 'rubrica' && currentRubricaLetter === descriptor.rubricaLetter && currentRubricaPageIndex === descriptor.rubricaPageIndex && strokes === snapshot) dirty = false;
+  const requestSerial = saveRequestSerial;
+  const styleSnapshot = pageStyle;
+  const saving = persistSnapshot(descriptor, snapshot, updateStatus, { ...pageStyle, template:'ruled' }, imageSnapshot);
+  const writeRevision = localWriteRevision;
+  const ok = await saving;
+  if (ok && currentPageKind === 'rubrica' && currentRubricaLetter === descriptor.rubricaLetter && currentRubricaPageIndex === descriptor.rubricaPageIndex
+      && strokes === snapshot && images === imageSnapshot && pageStyle === styleSnapshot
+      && saveRequestSerial === requestSerial && localWriteRevision === writeRevision && !drawing) dirty = false;
   return ok;
 }
 
@@ -8565,16 +8768,21 @@ window.addEventListener('pagehide', () => {
 });
 
 async function loadInitialPage() {
+  if (remoteInkUnsafe() || remotePageCommit || pendingRemoteProjection || remoteApplyInProgress) return false;
+  const revision = captureInkRevision();
   statusLabel.textContent = 'caricamento';
   try {
     await openDb();
-    await recoverLifecycleJournal().catch((err) => console.warn('Recovery journal lifecycle non riuscito', err));
+    if (remoteInkUnsafe() || !sameInkRevision(revision)) return false;
+    if (!ready) await recoverLifecycleJournal().catch((err) => console.warn('Recovery journal lifecycle non riuscito', err));
+    if (remoteInkUnsafe() || !sameInkRevision(revision)) return false;
     const [record, globalRecord] = await Promise.all([
-      getRecord(currentPageKey()),
+      getRecord(revision.key),
       getRecord(GLOBAL_PAGE_STYLE_KEY),
       ensureNotesCount(currentDate)
     ]);
     session.storageReads += 2;
+    if (remoteInkUnsafe() || !sameInkRevision(revision)) return false;
     globalPageStyle = globalRecord?.pageStyle ? normalizePageStyle(globalRecord.pageStyle) : { ...DEFAULT_PAGE_STYLE };
     strokes = Array.isArray(record?.strokes) ? record.strokes : [];
     images = imagesFromRecord(record);
@@ -8586,21 +8794,18 @@ async function loadInitialPage() {
     resetUndoHistory();
     dirty = false;
     await migrateLegacyErasersOnCurrentPage();
+    if (dirty || drawing || revision.key !== currentPageKey() || pageTurning || pageSwipe) return false;
     renderAll();
     renderImages();
     statusLabel.textContent = (strokes.length || images.length) ? 'pagina caricata' : 'pagina nuova';
+    return true;
   } catch (err) {
     session.storageErrors++;
-    strokes = [];
-    images = [];
-    selectedImageId = null;
-    pageStyle = { ...DEFAULT_PAGE_STYLE };
-    applyPageStyle();
-    updatePageStyleUi();
-    renderAll();
-    renderImages();
-    statusLabel.textContent = 'storage non disponibile';
+    if (remoteInkUnsafe() || !sameInkRevision(revision)) return false;
+    // Nessuno snapshot di lettura valido: non sostituire la pagina in memoria.
+    statusLabel.textContent = 'storage non disponibile · pagina conservata';
     console.warn('Caricamento pagina non riuscito', err);
+    return false;
   }
 }
 
@@ -8691,7 +8896,12 @@ async function bootAgenda() {
       protocolVersion: syncFoundation.protocolVersion,
       getConfig: cloudTransportConfig,
       getReplicaId: () => syncFoundation?.replicaId || '',
-      flushLocal: async () => { await ensureCurrentPageImageBlobs(); if (dirty) await persistNow(); },
+      flushLocal: async () => {
+        if (inkMutationBusy() || remoteApplyInProgress) throw new DOMException('Ink priority', 'AbortError');
+        await ensureCurrentPageImageBlobs();
+        if (dirty) await persistNow();
+        if (remoteInkUnsafe()) throw new DOMException('Ink priority: salvataggio locale non concluso', 'AbortError');
+      },
       loadPendingEvents: listCloudPendingEvents,
       markEventsSent: markCloudEventsSent,
       getPullCursor: getCloudPullCursor,
@@ -8723,7 +8933,12 @@ async function bootAgenda() {
       protocolVersion: syncFoundation.protocolVersion,
       getConfig: () => ({ endpoint: lanHubUrlInput?.value || '', syncKey: lanSyncKeyInput?.value || '' }),
       getReplicaId: () => syncFoundation?.replicaId || '',
-      flushLocal: async () => { await ensureCurrentPageImageBlobs(); if (dirty) await persistNow(); },
+      flushLocal: async () => {
+        if (inkMutationBusy() || remoteApplyInProgress) throw new DOMException('Ink priority', 'AbortError');
+        await ensureCurrentPageImageBlobs();
+        if (dirty) await persistNow();
+        if (remoteInkUnsafe()) throw new DOMException('Ink priority: salvataggio locale non concluso', 'AbortError');
+      },
       loadPendingEvents: listPendingSyncEvents,
       markEventsSent: markSyncEventsSent,
       getPullCursor: getLanPullCursor,
